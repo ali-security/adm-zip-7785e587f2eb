@@ -1,7 +1,9 @@
 "use strict";
 
 const { expect } = require("chai");
+const zlib = require("zlib");
 const Zip = require("../adm-zip");
+const Utils = require("../util");
 
 // Regression test for CVE-2026-39244:
 // adm-zip allocated the entry output buffer from the attacker-declared
@@ -22,10 +24,11 @@ const u32 = (n) => {
 };
 
 // Build a single-entry zip that declares `declaredSize` uncompressed bytes while
-// only carrying `content` bytes of (crc-invalid) payload.
-function craftBomb(declaredSize, method, content) {
+// only carrying `content` bytes of payload. The crc defaults to 0, which is
+// deliberately wrong: alloc used to happen before the crc check.
+function craftBomb(declaredSize, method, content, crc) {
     const name = Buffer.from("a");
-    const crc = 0; // deliberately wrong: alloc used to happen before the crc check
+    crc = crc || 0;
     const lfh = Buffer.concat([
         u32(0x04034b50),
         u16(20),
@@ -99,5 +102,129 @@ describe("decompression bomb (declared size) - CVE-2026-39244", () => {
         zip.addFile("d.txt", payload);
         const round = new Zip(zip.toBuffer());
         expect(round.readFile("d.txt").equals(payload)).to.equal(true);
+    });
+});
+
+// Regression test for GHSA-c6fg-446q-cg94:
+// the synchronous getData() path caps the inflated output at the entry's
+// declared uncompressed size (maxOutputLength), but getDataAsync() streamed the
+// data through zlib.createInflateRaw(), which ignores maxOutputLength, and
+// returned however many bytes the DEFLATE stream expanded to. An archive whose
+// entry declares 1 (or 0) uncompressed bytes could therefore make the async
+// path materialise megabytes of output with no error.
+describe("decompression bomb (async output cap) - GHSA-c6fg-446q-cg94", () => {
+    const nodeMajor = +process.versions.node.split(".")[0];
+    const BOMB_SIZE = 8 * 1024 * 1024; // real inflated size, far above the declared size
+    const bombPayload = Buffer.alloc(BOMB_SIZE, 0x41);
+    const bombDeflated = zlib.deflateRawSync(bombPayload);
+    // valid crc, so only the size cap can stop the read
+    const bombCrc = Utils.crc32(bombPayload);
+
+    // Read the single entry asynchronously and assert the size cap rejected it,
+    // with the callback invoked exactly once.
+    function expectAsyncCapped(zip, done) {
+        let calls = 0;
+        zip.getEntries()[0].getDataAsync(function (data, err) {
+            calls++;
+            if (calls !== 1) return;
+            try {
+                expect(err, "async read must fail instead of returning the inflated bomb").to.be.an("error");
+                expect(err.message).to.match(/exceeds the declared uncompressed size/);
+                expect(data.length).to.equal(0);
+            } catch (e) {
+                return done(e);
+            }
+            // the inflate stream is torn down: no later success callback may follow
+            setTimeout(function () {
+                try {
+                    expect(calls).to.equal(1);
+                    done();
+                } catch (e) {
+                    done(e);
+                }
+            }, 50);
+        });
+    }
+
+    it("rejects an entry declaring 1 byte that inflates to megabytes", (done) => {
+        expectAsyncCapped(new Zip(craftBomb(1, 8 /* DEFLATED */, bombDeflated, bombCrc)), done);
+    });
+
+    it("rejects an entry declaring 0 bytes that inflates to megabytes", (done) => {
+        expectAsyncCapped(new Zip(craftBomb(0, 8 /* DEFLATED */, bombDeflated, bombCrc)), done);
+    });
+
+    it("surfaces the cap through readFileAsync and readAsTextAsync", (done) => {
+        const zip = new Zip(craftBomb(1, 8 /* DEFLATED */, bombDeflated, bombCrc));
+        zip.readFileAsync("a", function (data, err) {
+            try {
+                expect(err, "readFileAsync must fail").to.be.an("error");
+                expect(err.message).to.match(/exceeds the declared uncompressed size/);
+                expect(data.length).to.equal(0);
+            } catch (e) {
+                return done(e);
+            }
+            zip.readAsTextAsync("a", function (text, err2) {
+                try {
+                    expect(err2, "readAsTextAsync must fail").to.be.an("error");
+                    expect(err2.message).to.match(/exceeds the declared uncompressed size/);
+                    done();
+                } catch (e) {
+                    done(e);
+                }
+            });
+        });
+    });
+
+    it("does not let a 0-byte declared size disable the synchronous cap", () => {
+        const zip = new Zip(craftBomb(0, 8 /* DEFLATED */, bombDeflated, bombCrc));
+        // zlib's maxOutputLength is only applied on Node >= 15 (see methods/inflater.js)
+        if (nodeMajor >= 15) {
+            expect(() => zip.getEntries()[0].getData()).to.throw();
+        }
+    });
+
+    it("still reads asynchronously an entry inflating to exactly its declared size", (done) => {
+        const zip = new Zip(craftBomb(BOMB_SIZE, 8 /* DEFLATED */, bombDeflated, bombCrc));
+        zip.getEntries()[0].getDataAsync(function (data, err) {
+            try {
+                expect(err).to.equal(undefined);
+                expect(data.length).to.equal(BOMB_SIZE);
+                expect(data.equals(bombPayload)).to.equal(true);
+                done();
+            } catch (e) {
+                done(e);
+            }
+        });
+    });
+
+    it("still reads an empty DEFLATED entry declaring 0 bytes", (done) => {
+        const zip = new Zip(craftBomb(0, 8 /* DEFLATED */, zlib.deflateRawSync(Buffer.alloc(0)), 0));
+        expect(zip.getEntries()[0].getData().length).to.equal(0);
+        zip.getEntries()[0].getDataAsync(function (data, err) {
+            try {
+                expect(err).to.equal(undefined);
+                expect(data.length).to.equal(0);
+                done();
+            } catch (e) {
+                done(e);
+            }
+        });
+    });
+
+    it("still reads a legitimate DEFLATED entry asynchronously", (done) => {
+        const zip = new Zip();
+        const payload = Buffer.from("hello world ".repeat(5000));
+        zip.addFile("d.txt", payload);
+        const round = new Zip(zip.toBuffer());
+        round.readFileAsync("d.txt", function (data, err) {
+            try {
+                expect(err).to.equal(undefined);
+                expect(data.equals(payload)).to.equal(true);
+                done();
+            } catch (e) {
+                done(e);
+            }
+        });
     });
 });
